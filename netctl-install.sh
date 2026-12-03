@@ -4,13 +4,14 @@ set -u
 PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
 export PATH
 umask 077
-NETCTL_VERSION=0.2.3
+NETCTL_VERSION=0.2.4
 SELF=/usr/local/bin/netctl
 STATE=/var/lib/netctl/v2
 SYS=/proc/sys/net/ipv6/conf
 RUN=/run
 GAI=/etc/gai.conf
 DNS=/etc/resolv.conf
+NETWORKD=/etc/systemd/network
 DROP=/etc/systemd/resolved.conf.d/90-netctl.conf
 TABLE=netctl_v2_ipv4
 WAIT=90
@@ -244,6 +245,7 @@ dns_mode() {
     fi
     if [ -L "$DNS" ] || [ ! -f "$DNS" ]; then say managed
     elif grep -Eqi '(generated|managed|created).*(NetworkManager|resolvconf|systemd-resolved|dhcp|dhcpcd)|^#.*(do not edit|nameserver configuration)' "$DNS"; then say managed
+    elif has pidof && pidof udhcpc dhclient dhcpcd NetworkManager >/dev/null 2>&1; then say managed
     else say static
     fi
 }
@@ -269,6 +271,63 @@ resolved_canonical() (
         printf '%s\n' "$r_route" | awk 'NR==1 {print ($1=="local"?$2:$1)}'
     done
 )
+networkd_dns_path() {
+    has networkctl && systemctl is-active --quiet systemd-networkd || return 1
+    info=$(LC_ALL=C SYSTEMD_COLORS=0 timeout 8 networkctl status "$1" --no-pager) || return 1
+    profile=$(printf '%s\n' "$info" | awk '/^[[:space:]]*Network File:[[:space:]]*/ {
+        sub(/^[[:space:]]*Network File:[[:space:]]*/, ""); print; exit
+    }')
+    case "$profile" in /*.network) ;; *) return 1;; esac
+    confname=${profile##*/}
+    case "$confname" in ''|[-.]*|*[!A-Za-z0-9_.-]*) return 1;; esac
+    [ -r "$profile" ] || return 1
+    # Avoid changing a shared profile or a wildcard match.
+    awk -v dev="$1" '
+      /^[[:space:]]*\[/ {m=($0 ~ /^[[:space:]]*\[Match\][[:space:]]*$/)}
+      m && /^[[:space:]]*Name[[:space:]]*=/ {
+        sub(/^[^=]*=[[:space:]]*/, ""); sub(/[[:space:]]+$/, "");
+        if ($0==dev) exact++; else ambiguous++;
+      }
+      END {exit !(exact==1 && ambiguous==0)}
+    ' "$profile" || return 1
+    for confroot in /usr/lib/systemd/network /usr/local/lib/systemd/network /run/systemd/network "$NETWORKD"; do
+        for conf in "$confroot/$confname.d/"*.conf; do
+            [ -f "$conf" ] || continue
+            case "$conf" in "$NETWORKD/$confname.d/90-netctl-dns.conf") continue;; esac
+            # Don't assume a different drop-in's matching or DNS policy is safe to override.
+            if grep -Eq '^[[:space:]]*\[Match\]|^[[:space:]]*(DNS|UseDNS)[[:space:]]*=' "$conf"; then return 1; fi
+        done
+    done
+    say "$NETWORKD/$confname.d/90-netctl-dns.conf"
+}
+networkd_dns_commit() {
+    out=$1 dns_values=$2
+    [ ! -L "$out" ] || return 1
+    if [ -e "$out" ] && ! grep -qx '# Managed by netctl DNS' "$out"; then return 1; fi
+    mkdir -p "$(dirname "$out")" "$STATE/networkd-dns" || return 1
+    confdir=$(dirname "$out"); confdir=${confdir##*/}
+    tmpfile=$(mktemp "$STATE/networkd.XXXXXXXX") || return 1
+    if ! { printf '# Managed by netctl DNS\n[Network]\nDNS=\nDNS=%s\n\n[DHCPv4]\nUseDNS=no\n\n[DHCPv6]\nUseDNS=no\n\n[IPv6AcceptRA]\nUseDNS=no\n' "$dns_values" >"$tmpfile" &&
+        chmod 644 "$tmpfile" && touch "$STATE/networkd-dns/$confdir" && atomic "$tmpfile" "$out"; }; then
+        rm -f "$tmpfile"
+        return 1
+    fi
+    rm -f "$tmpfile"
+}
+restore_networkd_dns() {
+    for net_record in "$STATE"/networkd-dns/*.network.d; do
+        [ -f "$net_record" ] || continue
+        net_name=${net_record##*/}
+        net_out=$NETWORKD/$net_name/90-netctl-dns.conf
+        if [ -L "$net_out" ]; then err "不删除符号链接：$net_out"; return 1; fi
+        if [ -e "$net_out" ]; then
+            grep -qx '# Managed by netctl DNS' "$net_out" || { err "DNS 配置已由外部修改，不删除：$net_out"; return 1; }
+            rm -f "$net_out" || return 1
+        fi
+        rm -f "$net_record" || return 1
+        restored_networkd=1
+    done
+}
 resolved_apply() {
     has resolvectl || { err "缺少 resolvectl，未修改 DNS"; return 1; }
     link=
@@ -283,11 +342,14 @@ resolved_apply() {
         fi
         link=$dev
     done
+    dns_target=$(networkd_dns_path "$link") || {
+        err "未识别 $link 的独立 systemd-networkd 配置，或有其他 DNS 配置冲突。未做临时修改；请先查看 networkctl status $link。"; return 1;
+    }
     previous=$(resolved_servers "$link") || { err "无法读取 $link 的原 DNS，未修改"; return 1; }
     wanted="$1${2:+ $2}"
     canonical=$(resolved_canonical "$wanted") || { err "无法核验 DNS 地址，未修改"; return 1; }
     say "原 DNS（$link）：${previous:-未设置}"
-    yesno "将 $link 的 DNS 改为 $wanted？仅运行时生效，可能影响内网域名" || return 0
+    yesno "将 $link 的 DNS 改为 $wanted？现在生效并写入开机配置，可能影响内网域名" || return 0
     backupdir=$RSTATE/dns-links
     mkdir -p "$backupdir" || return 1
     if [ ! -f "$backupdir/$link" ]; then
@@ -301,19 +363,23 @@ resolved_apply() {
        timeout 10 resolvectl query --cache=no --interface="$link" example.com. >/dev/null 2>&1 &&
        actual=$(resolved_servers "$link") &&
        canonical_actual=$(resolved_canonical "$actual") &&
-       [ "$canonical_actual" = "$canonical" ]; then
+       [ "$canonical_actual" = "$canonical" ] &&
+       networkd_dns_commit "$dns_target" "$wanted"; then
         say "$link DNS 已更新并通过解析测试：$actual"
-        say "不写开机配置；续租或重启可能覆盖。只恢复 DNS 可选 15。"
+        say "开机配置已保存：$dns_target"
+        say "不重启网卡。下次开机加载持久配置；恢复 DNS 可选 15。"
         return 0
     fi
     if resolved_write "$link" "$previous"; then
-        err "DNS 设置或验证未通过，已恢复 $link 变更前的 DNS。"
+        err "DNS 设置、验证或保存未通过，已恢复 $link 变更前的 DNS。"
     else
         err "DNS 验证失败，自动恢复也失败；可选 15 重试恢复。"
     fi
 }
 restore_dns() {
     assert_idle || return 1
+    restored_networkd=0
+    restore_networkd_dns || return 1
     restore_original "$DNS" dns || return 1
     if [ -e "$STATE/resolved.orig" ] || [ -e "$STATE/resolved.absent" ]; then
         restore_original "$DROP" resolved || return 1
@@ -330,6 +396,7 @@ restore_dns() {
     done
     rm -f "$STATE"/dns.orig "$STATE"/dns.absent "$STATE"/resolved.orig "$STATE"/resolved.absent || return 1
     say "已处理 netctl 的 DNS 恢复记录。"
+    [ "$restored_networkd" -eq 0 ] || say "已撤销开机配置；本次开机若无原始 DNS 记录，网管下次启动时恢复原配置。"
 }
 dns_set() {
     assert_idle || return 1
@@ -355,7 +422,7 @@ dns_set() {
         static) target=$DNS; key=dns
                 if has lsattr && lsattr -d "$DNS" 2>/dev/null | awk 'NR==1 && $1 ~ /i/ { exit 42 }' ; then :
                 elif [ "$?" -eq 42 ]; then err "resolv.conf 已锁定；不自动解锁。确认是旧版设置后可手动执行 chattr -i /etc/resolv.conf。"; return 1; fi
-                yesno "改写静态 resolv.conf？DHCP 仍可能覆盖，不会用 chattr 锁定" || return 0;;
+                yesno "保存到静态 resolv.conf？只在没有其他服务接管此文件时可持久生效，不会用 chattr 锁定" || return 0;;
     esac
     save_original "$target" "$key" || return 1
     tmpdir=$(mktemp -d "$STATE/dns.XXXXXXXX") || return 1
