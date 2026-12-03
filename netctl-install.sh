@@ -1,0 +1,427 @@
+#!/bin/sh
+# netctl: Debian / Ubuntu / Alpine network manager
+set -u
+PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
+export PATH
+umask 077
+NETCTL_VERSION=0.2.0
+SELF=/usr/local/bin/netctl
+STATE=/var/lib/netctl/v2
+SYS=/proc/sys/net/ipv6/conf
+RUN=/run
+GAI=/etc/gai.conf
+DNS=/etc/resolv.conf
+DROP=/etc/systemd/resolved.conf.d/90-netctl.conf
+TABLE=netctl_v2_ipv4
+WAIT=90
+RSTATE=$RUN/netctl-v2
+P=$RSTATE/pending
+OS=linux
+OSNAME=Linux
+if [ -r /etc/os-release ]; then
+    . /etc/os-release
+    OS=${ID:-linux}
+    OSNAME=${PRETTY_NAME:-Linux}
+fi
+say() { printf '%s\n' "$*"; }
+err() { printf '错误：%s\n' "$*" >&2; return 1; }
+has() { command -v "$1" >/dev/null 2>&1; }
+yesno() { printf '%s [y/N] ' "$*"; IFS= read -r answer && case "$answer" in y|Y|yes|YES) return 0;; *) return 1;; esac; }
+root() { [ "$(id -u)" -eq 0 ] || { err "请用 root 运行此操作"; exit 1; }; }
+lock() {
+    root
+    has flock || { err "缺少 flock。Debian/Ubuntu 安装 util-linux，Alpine 可安装 flock。"; return 1; }
+    mkdir -p "$STATE" "$RSTATE" && chmod 700 "$STATE" "$RSTATE" || return 1
+    exec 9>"$STATE/lock" || return 1
+    flock -w 20 9 || { err "另一项 netctl 操作正在运行"; return 1; }
+}
+ipv6_state() { cat "$SYS/all/disable_ipv6" 2>/dev/null; }
+table_exists() { nft list table ip "$1" >/dev/null 2>&1; }
+nft_check() { nft list tables >/dev/null 2>&1 || { err "无法检查 nftables（可能是容器权限不足）"; return 1; }; }
+remote_family() {
+    if [ -n "${SSH_CONNECTION:-}" ]; then
+        set -- $SSH_CONNECTION
+        case "${3:-}" in ::ffff:*|::FFFF:*) say 4;; *:*) say 6;; *.*) say 4;; *) say unknown;; esac
+        return
+    fi
+    if [ -n "${SSH_CLIENT:-}${SSH_TTY:-}" ]; then say unknown; return; fi
+    pid=$$
+    while [ "$pid" -gt 1 ] 2>/dev/null; do
+        comm=$(cat "/proc/$pid/comm" 2>/dev/null) || break
+        case "$comm" in sshd|sshd-*) say unknown; return;; esac
+        pid=$(awk '/^PPid:/ {print $2}' "/proc/$pid/status" 2>/dev/null)
+    done
+    say console
+}
+systemd_boot() { [ -d "$RUN/systemd/system" ]; }
+snapshot_v6() {
+    for file in "$SYS"/*/disable_ipv6; do
+        [ -f "$file" ] || return 1
+        val=$(cat "$file") || return 1
+        case "$val" in 0|1) ;; *) return 1;; esac
+        printf '%s\t%s\n' "$(basename "$(dirname "$file")")" "$val" || return 1
+    done > "$1"
+}
+restore_v6() {
+    fail=0
+    [ -s "$1" ] || return 1
+    # Writing all can reset existing interfaces. Restore all/default first, then each saved interface.
+    for special in all default; do
+        val=$(awk -v n="$special" '$1==n {print $2; exit}' "$1")
+        case "$val" in 0|1) printf '%s\n' "$val" > "$SYS/$special/disable_ipv6" || fail=1;; *) fail=1;; esac
+    done
+    while IFS="$(printf '\t')" read -r nic val; do
+        case "$nic" in all|default) continue;; esac
+        file="$SYS/$nic/disable_ipv6"
+        [ -f "$file" ] || continue
+        printf '%s\n' "$val" > "$file" || fail=1
+    done < "$1"
+    [ "$fail" -eq 0 ]
+}
+pending() { [ -s "$P/token" ]; }
+assert_idle() { ! pending || { err "已有待确认操作。请先运行 netctl --confirm 或 netctl --rollback"; return 1; }; }
+rollback() {
+    pending || { say "无待回滚操作。"; return 0; }
+    [ -z "${1:-}" ] || [ "$(cat "$P/token")" = "$1" ] || return 0
+    case "$(cat "$P/action")" in
+        4) nft_check || return 1
+           if table_exists "$TABLE"; then nft delete table ip "$TABLE" || return 1; fi ;;
+        6) restore_v6 "$P/ipv6" || { err "IPv6 未完全恢复，请从控制台运行 netctl --rollback 重试"; return 1; } ;;
+        *) err "无法识别待回滚操作"; return 1 ;;
+    esac
+    rm -rf "$P" || return 1
+    say "已回滚。IPv6 地址或路由可能需要等待 RA/DHCP，或由网络管理器重新获取。"
+}
+arm() {
+    token=$1
+    if systemd_boot; then
+        has systemd-run || { err "缺少 systemd-run，不能安全试停协议"; return 1; }
+        systemd-run --quiet --unit="netctl-rollback-$token" --on-active="${WAIT}s" \
+            --timer-property=AccuracySec=1s "$SELF" --rollback "$token" 9>&- || return 1
+    else
+        has nohup || { err "缺少 nohup，不能安全试停协议"; return 1; }
+        nohup "$SELF" --watch "$token" </dev/null >>"$STATE/rollback.log" 2>&1 9>&- &
+        i=0
+        while [ ! -f "$P/ready" ] && [ "$i" -lt 5 ]; do sleep 1; i=$((i+1)); done
+        [ -f "$P/ready" ] || { err "回滚进程未启动"; return 1; }
+    fi
+}
+trial() {
+    family=$1
+    assert_idle || return 1
+    [ -x "$SELF" ] || { err "请先安装，再运行 netctl"; return 1; }
+    has ip || { err "缺少 ip 命令"; return 1; }
+    ssh=$(remote_family)
+    case "$ssh" in "$family"|unknown) err "当前 SSH 使用 IPv$family 或无法确认地址族，拒绝试停"; return 1;; esac
+    if [ "$family" = 4 ]; then
+        has nft || { err "试停 IPv4 需要 nftables。Debian/Ubuntu 安装 nftables；Alpine 执行 apk add nftables。"; return 1; }
+        nft_check || return 1
+        if table_exists "$TABLE" || table_exists netctl_ipv4; then err "已存在 netctl IPv4 阻断规则，请先恢复"; return 1; fi
+        [ "$(ipv6_state)" = 0 ] && ip -6 route get 2606:4700:4700::1111 >/dev/null 2>&1 || {
+            err "未检测到可用的另一协议（IPv6 路由）；拒绝试停 IPv4"; return 1; }
+    else
+        [ "$(ipv6_state)" = 0 ] || { err "IPv6 已关闭或不可管理"; return 1; }
+        if [ -f "$RSTATE/ipv4.confirmed" ]; then err "IPv4 有已确认的 netctl 阻断记录；请先恢复 IPv4"; return 1; fi
+        if has nft; then
+            nft_check || return 1
+            if table_exists "$TABLE" || table_exists netctl_ipv4; then err "IPv4 已被 netctl 阻断；拒绝再关 IPv6"; return 1; fi
+        fi
+        ip -4 route get 1.1.1.1 >/dev/null 2>&1 || {
+            err "未检测到可用的另一协议（IPv4 路由）；拒绝试停 IPv6"; return 1; }
+    fi
+    say "路由存在不代表外网或 DNS 可用。先准备另一条 SSH 连接或服务商控制台。"
+    yesno "试停 IPv$family？未确认将在约 $WAIT 秒后回滚" || return 0
+    stage=$(mktemp -d "$RSTATE/stage.XXXXXXXX") || return 1
+    token=${stage##*.}
+    if ! { printf '%s\n' "$token" > "$stage/token" &&
+           printf '%s\n' "$family" > "$stage/action" &&
+           { [ "$family" = 4 ] || snapshot_v6 "$stage/ipv6"; } &&
+           mv "$stage" "$P"; }; then
+        rm -rf "$stage"
+        return 1
+    fi
+    if ! arm "$token"; then rm -rf "$P"; err "未建立回滚保护，网络未修改"; return 1; fi
+    if [ "$family" = 4 ]; then
+        if ! nft -f - <<'NFT'
+table ip netctl_v2_ipv4 {
+    chain inbound { type filter hook input priority -10; policy accept; iifname != "lo" drop; }
+    chain outbound { type filter hook output priority -10; policy accept; oifname != "lo" drop; }
+    chain transit { type filter hook forward priority -10; policy drop; }
+}
+NFT
+        then rollback "$token"; return 1; fi
+    else
+        if ! { printf '1\n' > "$SYS/all/disable_ipv6" && printf '1\n' > "$SYS/default/disable_ipv6"; }; then
+            rollback "$token"; return 1
+        fi
+    fi
+    say "已试停 IPv$family。确认前请用另一条连接验证 SSH、DNS 和 VPN。"
+    say "保留到本次开机结束：netctl --confirm"
+    say "立即撤销：netctl --rollback"
+}
+commit() {
+    pending || { say "无待确认操作，可能已自动回滚。"; return 0; }
+    if [ "$(cat "$P/action")" = 6 ]; then
+        cp "$P/ipv6" "$RSTATE/ipv6.saved.tmp" && mv -f "$RSTATE/ipv6.saved.tmp" "$RSTATE/ipv6.saved" || return 1
+    else
+        touch "$RSTATE/ipv4.confirmed" || return 1
+    fi
+    rm -rf "$P" || return 1
+    say "已确认。该协议改动仅在本次开机内生效，不写开机配置。"
+}
+unblock4() {
+    assert_idle || return 1
+    has nft || { say "未找到 nft，不修改。"; return 0; }
+    nft_check || return 1
+    if table_exists "$TABLE"; then nft delete table ip "$TABLE" || return 1; fi
+    rm -f "$RSTATE/ipv4.confirmed" || return 1
+    if table_exists netctl_ipv4; then say "另有旧版 netctl_ipv4 表，请先确认旧版规则再单独清理。"; fi
+    say "新版 netctl 的 IPv4 阻断已解除。"
+}
+unblock6() {
+    assert_idle || return 1
+    [ -s "$RSTATE/ipv6.saved" ] || { say "没有新版保存的试停记录；不覆盖系统或旧版脚本的 IPv6 设置。"; return 0; }
+    restore_v6 "$RSTATE/ipv6.saved" || return 1
+    rm -f "$RSTATE/ipv6.saved"
+    say "已恢复试停前保存的 IPv6 设置；若地址未恢复，请检查 RA/DHCP。"
+}
+atomic() {
+    af_src=$1 af_dst=$2
+    af_tmp=$(mktemp "$(dirname "$af_dst")/.netctl.XXXXXXXX") || return 1
+    if cp -p "$af_src" "$af_tmp" && mv -f "$af_tmp" "$af_dst"; then return 0; fi
+    rm -f "$af_tmp"
+    return 1
+}
+save_original() {
+    so_path=$1 so_key=$2
+    [ ! -L "$so_path" ] || { err "拒绝覆盖符号链接：$so_path"; return 1; }
+    if [ ! -e "$STATE/$so_key.orig" ] && [ ! -e "$STATE/$so_key.absent" ]; then
+        if [ -e "$so_path" ]; then
+            [ -f "$so_path" ] && cp -p "$so_path" "$STATE/$so_key.orig.tmp" &&
+                mv -f "$STATE/$so_key.orig.tmp" "$STATE/$so_key.orig" || return 1
+        else
+            touch "$STATE/$so_key.absent" || return 1
+        fi
+    fi
+}
+restore_original() {
+    ro_path=$1 ro_key=$2
+    [ -f "$STATE/$ro_key.orig" ] || [ -f "$STATE/$ro_key.absent" ] || return 0
+    [ ! -L "$ro_path" ] || { err "拒绝替换符号链接：$ro_path"; return 1; }
+    if [ -f "$STATE/$ro_key.orig" ]; then
+        atomic "$STATE/$ro_key.orig" "$ro_path"
+    elif [ -f "$STATE/$ro_key.absent" ]; then
+        rm -f "$ro_path"
+    fi
+}
+priority() {
+    assert_idle || return 1
+    mode=$1
+    if [ "$OS" = alpine ] || ! has getconf || ! getconf GNU_LIBC_VERSION >/dev/null 2>&1; then
+        err "此系统不是 glibc；不能用 gai.conf 设置全局优先级。用应用自己的选项，例如 curl -$mode。"
+        return 1
+    fi
+    save_original "$GAI" gai || return 1
+    src=$GAI; [ -f "$src" ] || src=/dev/null
+    tmp=$(mktemp "$STATE/gai.XXXXXXXX") || return 1
+    if ! awk '/^# BEGIN NETCTL$/ {if (skip) exit 2; skip=1; next}
+      /^# END NETCTL$/ {if (!skip) exit 2; skip=0; next}
+      !skip {print} END {if (skip) exit 2}' "$src" >"$tmp"; then rm -f "$tmp"; return 1; fi
+    if grep -Eq '^[[:space:]]*precedence[[:space:]]' "$tmp"; then
+        rm -f "$tmp"; err "已有自定义 precedence，保留原文件，不覆盖。"; return 1
+    fi
+    pref=10; [ "$mode" = 4 ] && pref=100
+    if ! { printf '\n# BEGIN NETCTL\nprecedence ::1/128 50\nprecedence ::/0 40\nprecedence 2002::/16 30\nprecedence ::/96 20\nprecedence ::ffff:0:0/96 %s\n# END NETCTL\n' "$pref" >>"$tmp" &&
+        chmod 644 "$tmp" && atomic "$tmp" "$GAI"; }; then rm -f "$tmp"; return 1; fi
+    rm -f "$tmp"
+    say "已设 IPv$mode 优先。仅对遵循 glibc 地址选择的应用生效；长驻进程可能需重启。"
+}
+dns_mode() {
+    if systemd_boot && has systemctl && systemctl is-active --quiet systemd-resolved; then
+        case "$(readlink -f "$DNS" 2>/dev/null)" in
+            "$RUN"/systemd/resolve/stub-resolv.conf|"$RUN"/systemd/resolve/resolv.conf) say resolved; return ;;
+        esac
+    fi
+    if [ -L "$DNS" ] || [ ! -f "$DNS" ]; then say managed
+    elif grep -Eqi '(generated|managed|created).*(NetworkManager|resolvconf|systemd-resolved|dhcp|dhcpcd)|^#.*(do not edit|nameserver configuration)' "$DNS"; then say managed
+    else say static
+    fi
+}
+dns_set() {
+    assert_idle || return 1
+    d1=$1 d2=$2
+    [ -n "$d1" ] || { err "首选 DNS 不能为空"; return 1; }
+    has timeout || { err "缺少 timeout，不能验证 DNS；未修改"; return 1; }
+    for addr in "$d1" "$d2"; do
+        [ -n "$addr" ] || continue
+        case "$addr" in
+            *[!0-9a-fA-F.:]*) err "无效 DNS 地址：$addr"; return 1;;
+            *:*) ip -6 route get "$addr" >/dev/null 2>&1 || { err "无法经 IPv6 路由到 $addr"; return 1; };;
+            *.*) if has nft && { table_exists "$TABLE" || table_exists netctl_ipv4; }; then
+                      err "IPv4 被阻断，请使用 IPv6 DNS"; return 1
+                  fi
+                  ip -4 route get "$addr" >/dev/null 2>&1 || { err "无法经 IPv4 路由到 $addr"; return 1; };;
+            *) err "请输入 IPv4 或 IPv6 字面地址"; return 1;;
+        esac
+    done
+    dm=$(dns_mode)
+    case "$dm" in
+        managed) err "resolv.conf 由网络服务管理；请到 DHCP、NetworkManager 或 resolvconf 更改，脚本不会接管。"; return 1;;
+        resolved) target=$DROP; key=resolved; mkdir -p "$(dirname "$target")" || return 1;;
+        static) target=$DNS; key=dns
+                if has lsattr && lsattr -d "$DNS" 2>/dev/null | awk 'NR==1 && $1 ~ /i/ { exit 42 }' ; then :
+                elif [ "$?" -eq 42 ]; then err "resolv.conf 已锁定；不自动解锁。确认是旧版设置后可手动执行 chattr -i /etc/resolv.conf。"; return 1; fi
+                yesno "改写静态 resolv.conf？DHCP 仍可能覆盖，不会用 chattr 锁定" || return 0;;
+    esac
+    save_original "$target" "$key" || return 1
+    tmpdir=$(mktemp -d "$STATE/dns.XXXXXXXX") || return 1
+    if [ -e "$target" ]; then cp -p "$target" "$tmpdir/previous" || { rm -rf "$tmpdir"; return 1; }; fi
+    if [ "$dm" = resolved ]; then
+        printf '[Resolve]\nDNS=%s%s\n' "$d1" "${d2:+ $d2}" >"$tmpdir/new"
+    else
+        { printf '# Managed by netctl\nnameserver %s\n' "$d1"
+          [ -z "$d2" ] || printf 'nameserver %s\n' "$d2"
+          awk '$1 != "nameserver" && $0 != "# Managed by netctl" {print}' "$DNS"; } >"$tmpdir/new"
+    fi || { rm -rf "$tmpdir"; return 1; }
+    if ! { chmod 644 "$tmpdir/new" && atomic "$tmpdir/new" "$target"; }; then rm -rf "$tmpdir"; return 1; fi
+    if { [ "$dm" != resolved ] || timeout 15 systemctl restart systemd-resolved; } &&
+       { if [ "$dm" = resolved ] && has resolvectl; then
+             timeout 8 resolvectl query example.com >/dev/null 2>&1
+         elif has nslookup; then timeout 8 nslookup example.com >/dev/null 2>&1
+         elif has getent; then timeout 8 getent ahosts example.com >/dev/null 2>&1
+         else false; fi; }; then
+        rm -rf "$tmpdir"
+        say "DNS 已写入，系统域名解析测试通过。"
+        [ "$dm" != resolved ] || say "resolved 的链路专用 DNS 仍可能优先，运行 resolvectl status 查看。"
+        return 0
+    fi
+    if { if [ -f "$tmpdir/previous" ]; then atomic "$tmpdir/previous" "$target"; else rm -f "$target"; fi; } &&
+       { [ "$dm" != resolved ] || timeout 15 systemctl restart systemd-resolved; }; then
+        rm -rf "$tmpdir"
+        err "域名解析验证未通过，已恢复变更前的 DNS。"
+    else
+        err "解析验证和自动恢复均未完成；请用菜单的恢复功能或控制台检查。"
+    fi
+}
+preset() {
+    setname=$1
+    f=4
+    if ! ip -4 route get 1.1.1.1 >/dev/null 2>&1 ||
+       { has nft && { table_exists "$TABLE" || table_exists netctl_ipv4; }; }; then f=6; fi
+    case "$setname:$f" in
+        cf:4) dns_set 1.1.1.1 1.0.0.1;; gg:4) dns_set 8.8.8.8 8.8.4.4;;
+        mix:4) dns_set 1.1.1.1 8.8.8.8;;
+        cf:6) dns_set 2606:4700:4700::1111 2606:4700:4700::1001;;
+        gg:6) dns_set 2001:4860:4860::8888 2001:4860:4860::8844;;
+        mix:6) dns_set 2606:4700:4700::1111 2001:4860:4860::8888;;
+    esac
+}
+restore_all() {
+    if pending; then rollback || return 1; fi
+    unblock4 && unblock6 || return 1
+    restore_original "$GAI" gai || return 1
+    restore_original "$DNS" dns || return 1
+    if [ -e "$STATE/resolved.orig" ] || [ -e "$STATE/resolved.absent" ]; then
+        restore_original "$DROP" resolved || return 1
+        if systemd_boot && systemctl is-active --quiet systemd-resolved; then
+            timeout 15 systemctl restart systemd-resolved || return 1
+        fi
+    fi
+    rm -f "$STATE"/gai.orig "$STATE"/gai.absent "$STATE"/dns.orig "$STATE"/dns.absent \
+        "$STATE"/resolved.orig "$STATE"/resolved.absent
+    say "已恢复新版接管前的设置；未改动旧版备份或其他防火墙表。"
+}
+status() {
+    say "$OSNAME | $(uname -r) | netctl $NETCTL_VERSION"
+    case "$(ipv6_state)" in
+        0) say "IPv6：未全局禁用（仍需确认具体接口及地址）";;
+        1) say "IPv6：内核报告禁用";;
+        *) say "IPv6：未知";;
+    esac
+    if has nft && nft list tables >/dev/null 2>&1; then
+        if table_exists "$TABLE" || table_exists netctl_ipv4; then say "IPv4：检测到 netctl 阻断表"; else say "IPv4：未检测到 netctl 阻断表"; fi
+    else say "IPv4：无法核对 nftables 阻断表"; fi
+    if pending; then say "待确认：IPv$(cat "$P/action")（--confirm / --rollback）"; fi
+    if [ -r "$GAI" ]; then awk '/^# BEGIN NETCTL$/ {on=1} /^# END NETCTL$/ {on=0} on && /^precedence ::ffff:/ {print "地址优先级：" ($3==100?"IPv4":"IPv6")}' "$GAI"; fi
+    say "DNS 管理方式：$(dns_mode)"
+    if [ "$(dns_mode)" = resolved ] && has resolvectl; then resolvectl dns 2>/dev/null || :; else cat "$DNS" 2>/dev/null || :; fi
+    if has ip; then
+        say "默认路由："
+        ip -4 route show default
+        ip -6 route show default
+    fi
+}
+execute() {
+    lock || return 1
+    op=$1
+    shift
+    "$op" "$@"
+    rc=$?
+    exec 9>&-
+    return "$rc"
+}
+install_self() {
+    root
+    src=$0
+    case "$src" in /*) ;; *) src=./$src;; esac
+    [ -f "$src" ] || { err "请先保存脚本文件，再使用 sh 文件名 --install"; return 1; }
+    sh -n "$src" || return 1
+    mkdir -p "$(dirname "$SELF")" || return 1
+    [ ! -L "$SELF" ] && { [ ! -e "$SELF" ] || [ -f "$SELF" ]; } || { err "安装目标不是普通文件"; return 1; }
+    if [ -e "$SELF" ] && cmp -s "$src" "$SELF"; then say "netctl $NETCTL_VERSION 已安装。"; return 0; fi
+    lock || return 1
+    assert_idle || return 1
+    if [ -e "$SELF" ]; then
+        backup=$(mktemp "$SELF.bak.XXXXXXXX") || return 1
+        cp -p "$SELF" "$backup" || return 1
+        say "旧命令已备份：$backup"
+    fi
+    it=$(mktemp "$(dirname "$SELF")/.netctl-install.XXXXXXXX") || return 1
+    if cp "$src" "$it" && chmod 755 "$it" && mv -f "$it" "$SELF"; then
+        say "已安装 netctl $NETCTL_VERSION。安装未修改网络。"
+        return 0
+    fi
+    rm -f "$it"
+    return 1
+}
+menu() {
+    while :; do
+        printf '\n%s\n' "netctl $NETCTL_VERSION | $OSNAME" \
+            '1. IPv4 优先  2. IPv6 优先' \
+            '3. 试停 IPv6  4. 恢复 IPv6' \
+            '5. 试停 IPv4  6. 恢复 IPv4' \
+            '7. Cloudflare DNS  8. Google DNS  9. 混合 DNS  10. 自定义 DNS' \
+            '11. 状态  12. 恢复新版修改  13. 确认试停  14. 立即回滚  0. 退出'
+        printf '请选择：'
+        IFS= read -r opt || return 0
+        case "$opt" in
+            1) execute priority 4;; 2) execute priority 6;;
+            3) execute trial 6;; 4) execute unblock6;;
+            5) execute trial 4;; 6) execute unblock4;;
+            7) execute preset cf;; 8) execute preset gg;; 9) execute preset mix;;
+            10) printf '首选 DNS：'; IFS= read -r a || return 0
+                printf '备用 DNS（可留空）：'; IFS= read -r b || return 0
+                execute dns_set "$a" "$b";;
+            11) status;;
+            12) if yesno "恢复新版修改？可能影响当前网络"; then execute restore_all; fi;;
+            13) execute commit;; 14) execute rollback;; 0) return 0;;
+            *) say "无效选项";;
+        esac
+    done
+}
+case "${1:-}" in
+    '') menu;;
+    --install) install_self;;
+    --version|-V) say "netctl $NETCTL_VERSION";;
+    --status) status;;
+    --confirm) execute commit;;
+    --rollback) execute rollback "${2:-}";;
+    --watch)
+        root
+        [ "$#" -eq 2 ] && pending && [ "$(cat "$P/token")" = "$2" ] || exit 1
+        touch "$P/ready" || exit 1
+        sleep "$WAIT"
+        execute rollback "$2";;
+    --help|-h) say "netctl [--install | --status | --version | --confirm | --rollback]";;
+    *) err "未知选项，使用 netctl --help"; exit 2;;
+esac
