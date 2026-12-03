@@ -4,7 +4,7 @@ set -u
 PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
 export PATH
 umask 077
-NETCTL_VERSION=0.2.2
+NETCTL_VERSION=0.2.3
 SELF=/usr/local/bin/netctl
 STATE=/var/lib/netctl/v2
 SYS=/proc/sys/net/ipv6/conf
@@ -247,6 +247,90 @@ dns_mode() {
     else say static
     fi
 }
+resolved_servers() {
+    raw=$(LC_ALL=C timeout 8 resolvectl dns "$1") || return 1
+    printf '%s\n' "$raw" | awk '
+       /^Link [0-9]+ \(.*\):/ {sub(/^Link [0-9]+ \(.*\):[[:space:]]*/, ""); found++; raw=$0; next}
+       /^[[:space:]]/ && found==1 { raw=raw " " $0 }
+       END {if (found!=1) exit 1; $0=raw; $1=$1; print}'
+}
+resolved_write() (
+    link=$1 list=$2
+    set -f
+    set -- $list
+    [ "$#" -gt 0 ] || set -- ""
+    timeout 10 resolvectl dns "$link" "$@"
+)
+resolved_canonical() (
+    set -f
+    for r_addr in $1; do
+        case "$r_addr" in *:*) af=6;; *) af=4;; esac
+        r_route=$(ip "-$af" route get "$r_addr" 2>/dev/null) || return 1
+        printf '%s\n' "$r_route" | awk 'NR==1 {print ($1=="local"?$2:$1)}'
+    done
+)
+resolved_apply() {
+    has resolvectl || { err "缺少 resolvectl，未修改 DNS"; return 1; }
+    link=
+    for r_addr in "$1" "$2"; do
+        [ -n "$r_addr" ] || continue
+        case "$r_addr" in *:*) af=6;; *) af=4;; esac
+        r_route=$(ip "-$af" route get "$r_addr" 2>/dev/null) || return 1
+        dev=$(printf '%s\n' "$r_route" | route_devices)
+        case "$dev" in ''|lo|[-.]*|*[!A-Za-z0-9_.:-]*) err "无法确定 DNS 的出口网卡，未修改"; return 1;; esac
+        if [ -n "$link" ] && [ "$link" != "$dev" ]; then
+            err "两个 DNS 经不同网卡出站，未修改。请选择走同一网卡的 DNS。"; return 1
+        fi
+        link=$dev
+    done
+    previous=$(resolved_servers "$link") || { err "无法读取 $link 的原 DNS，未修改"; return 1; }
+    wanted="$1${2:+ $2}"
+    canonical=$(resolved_canonical "$wanted") || { err "无法核验 DNS 地址，未修改"; return 1; }
+    say "原 DNS（$link）：${previous:-未设置}"
+    yesno "将 $link 的 DNS 改为 $wanted？仅运行时生效，可能影响内网域名" || return 0
+    backupdir=$RSTATE/dns-links
+    mkdir -p "$backupdir" || return 1
+    if [ ! -f "$backupdir/$link" ]; then
+        tmp=$(mktemp "$RSTATE/dns-backup.XXXXXXXX") || return 1
+        if ! { printf '%s\n' "$previous" >"$tmp" && mv -f "$tmp" "$backupdir/$link"; }; then
+            rm -f "$tmp"
+            return 1
+        fi
+    fi
+    if resolved_write "$link" "$wanted" &&
+       timeout 10 resolvectl query --cache=no --interface="$link" example.com. >/dev/null 2>&1 &&
+       actual=$(resolved_servers "$link") &&
+       canonical_actual=$(resolved_canonical "$actual") &&
+       [ "$canonical_actual" = "$canonical" ]; then
+        say "$link DNS 已更新并通过解析测试：$actual"
+        say "不写开机配置；续租或重启可能覆盖。只恢复 DNS 可选 15。"
+        return 0
+    fi
+    if resolved_write "$link" "$previous"; then
+        err "DNS 设置或验证未通过，已恢复 $link 变更前的 DNS。"
+    else
+        err "DNS 验证失败，自动恢复也失败；可选 15 重试恢复。"
+    fi
+}
+restore_dns() {
+    assert_idle || return 1
+    restore_original "$DNS" dns || return 1
+    if [ -e "$STATE/resolved.orig" ] || [ -e "$STATE/resolved.absent" ]; then
+        restore_original "$DROP" resolved || return 1
+        if systemd_boot && systemctl is-active --quiet systemd-resolved; then
+            timeout 15 systemctl restart systemd-resolved || return 1
+        fi
+    fi
+    for record in "$RSTATE"/dns-links/*; do
+        [ -f "$record" ] || continue
+        dev=${record##*/}
+        saved=$(cat "$record") || return 1
+        resolved_write "$dev" "$saved" || { err "无法恢复 $dev 的 DNS"; return 1; }
+        rm -f "$record" || return 1
+    done
+    rm -f "$STATE"/dns.orig "$STATE"/dns.absent "$STATE"/resolved.orig "$STATE"/resolved.absent || return 1
+    say "已处理 netctl 的 DNS 恢复记录。"
+}
 dns_set() {
     assert_idle || return 1
     d1=$1 d2=$2
@@ -267,7 +351,7 @@ dns_set() {
     dm=$(dns_mode)
     case "$dm" in
         managed) err "resolv.conf 由网络服务管理；请到 DHCP、NetworkManager 或 resolvconf 更改，脚本不会接管。"; return 1;;
-        resolved) target=$DROP; key=resolved; mkdir -p "$(dirname "$target")" || return 1;;
+        resolved) resolved_apply "$d1" "$d2"; return $?;;
         static) target=$DNS; key=dns
                 if has lsattr && lsattr -d "$DNS" 2>/dev/null | awk 'NR==1 && $1 ~ /i/ { exit 42 }' ; then :
                 elif [ "$?" -eq 42 ]; then err "resolv.conf 已锁定；不自动解锁。确认是旧版设置后可手动执行 chattr -i /etc/resolv.conf。"; return 1; fi
@@ -276,27 +360,19 @@ dns_set() {
     save_original "$target" "$key" || return 1
     tmpdir=$(mktemp -d "$STATE/dns.XXXXXXXX") || return 1
     if [ -e "$target" ]; then cp -p "$target" "$tmpdir/previous" || { rm -rf "$tmpdir"; return 1; }; fi
-    if [ "$dm" = resolved ]; then
-        printf '[Resolve]\nDNS=%s%s\n' "$d1" "${d2:+ $d2}" >"$tmpdir/new"
-    else
-        { printf '# Managed by netctl\nnameserver %s\n' "$d1"
-          [ -z "$d2" ] || printf 'nameserver %s\n' "$d2"
-          awk '$1 != "nameserver" && $0 != "# Managed by netctl" {print}' "$DNS"; } >"$tmpdir/new"
-    fi || { rm -rf "$tmpdir"; return 1; }
+    { printf '# Managed by netctl\nnameserver %s\n' "$d1"
+      [ -z "$d2" ] || printf 'nameserver %s\n' "$d2"
+      awk '$1 != "nameserver" && $0 != "# Managed by netctl" {print}' "$DNS"; } >"$tmpdir/new" ||
+        { rm -rf "$tmpdir"; return 1; }
     if ! { chmod 644 "$tmpdir/new" && atomic "$tmpdir/new" "$target"; }; then rm -rf "$tmpdir"; return 1; fi
-    if { [ "$dm" != resolved ] || timeout 15 systemctl restart systemd-resolved; } &&
-       { if [ "$dm" = resolved ] && has resolvectl; then
-             timeout 8 resolvectl query example.com >/dev/null 2>&1
-         elif has nslookup; then timeout 8 nslookup example.com >/dev/null 2>&1
+    if { if has nslookup; then timeout 8 nslookup example.com >/dev/null 2>&1
          elif has getent; then timeout 8 getent ahosts example.com >/dev/null 2>&1
          else false; fi; }; then
         rm -rf "$tmpdir"
         say "DNS 已写入，系统域名解析测试通过。"
-        [ "$dm" != resolved ] || say "resolved 的链路专用 DNS 仍可能优先，运行 resolvectl status 查看。"
         return 0
     fi
-    if { if [ -f "$tmpdir/previous" ]; then atomic "$tmpdir/previous" "$target"; else rm -f "$target"; fi; } &&
-       { [ "$dm" != resolved ] || timeout 15 systemctl restart systemd-resolved; }; then
+    if { if [ -f "$tmpdir/previous" ]; then atomic "$tmpdir/previous" "$target"; else rm -f "$target"; fi; }; then
         rm -rf "$tmpdir"
         err "域名解析验证未通过，已恢复变更前的 DNS。"
     else
@@ -320,15 +396,8 @@ restore_all() {
     if pending; then rollback || return 1; fi
     unblock4 && unblock6 || return 1
     restore_original "$GAI" gai || return 1
-    restore_original "$DNS" dns || return 1
-    if [ -e "$STATE/resolved.orig" ] || [ -e "$STATE/resolved.absent" ]; then
-        restore_original "$DROP" resolved || return 1
-        if systemd_boot && systemctl is-active --quiet systemd-resolved; then
-            timeout 15 systemctl restart systemd-resolved || return 1
-        fi
-    fi
-    rm -f "$STATE"/gai.orig "$STATE"/gai.absent "$STATE"/dns.orig "$STATE"/dns.absent \
-        "$STATE"/resolved.orig "$STATE"/resolved.absent
+    restore_dns || return 1
+    rm -f "$STATE"/gai.orig "$STATE"/gai.absent
     say "已恢复新版接管前的设置；未改动旧版备份或其他防火墙表。"
 }
 brief_lines() {
@@ -485,6 +554,7 @@ menu() {
             '   8. Google DNS' \
             '   9. 混合 DNS' \
             '  10. 自定义 DNS' \
+            '  15. 恢复 DNS' \
             '' \
             '状态与恢复' \
             '  11. 查看状态' \
@@ -493,7 +563,7 @@ menu() {
             '  14. 立即回滚' \
             '' \
             '   0. 退出'
-        printf '\n请选择 [0–14]：'
+        printf '\n请选择 [0–15]：'
         IFS= read -r opt || return 0
         case "$opt" in
             1) execute priority 4;; 2) execute priority 6;;
@@ -504,6 +574,7 @@ menu() {
                 printf '备用 DNS（可留空）：'; IFS= read -r b || return 0
                 execute dns_set "$a" "$b";;
             11) status;;
+            15) if yesno "只恢复 netctl 修改过的 DNS？"; then execute restore_dns; fi;;
             12) if yesno "恢复新版修改？可能影响当前网络"; then execute restore_all; fi;;
             13) execute commit;; 14) execute rollback;; 0) return 0;;
             *) say "无效选项";;
