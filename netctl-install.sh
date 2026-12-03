@@ -4,7 +4,7 @@ set -u
 PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
 export PATH
 umask 077
-NETCTL_VERSION=0.2.1
+NETCTL_VERSION=0.2.2
 SELF=/usr/local/bin/netctl
 STATE=/var/lib/netctl/v2
 SYS=/proc/sys/net/ipv6/conf
@@ -331,16 +331,93 @@ restore_all() {
         "$STATE"/resolved.orig "$STATE"/resolved.absent
     say "已恢复新版接管前的设置；未改动旧版备份或其他防火墙表。"
 }
+brief_lines() {
+    awk -v max="$1" 'NF {n++; if (n<=max) printf "%s%s", (n==1?"":" | "), $0}
+      END {if (!n) printf "无"; else if (n>max) printf " | 另有 %d 项", n-max; print ""}'
+}
+interface_addrs() {
+    if result=$(ip -o "-$1" addr show scope global 2>/dev/null); then
+        printf '%s\n' "$result" | awk '$3 == "inet" || $3 == "inet6" {print $2 " " $4}'
+    elif result=$(ip "-$1" addr show scope global 2>/dev/null); then
+        printf '%s\n' "$result" | awk '
+          /^[0-9]+: / {dev=$2; sub(/:$/, "", dev); sub(/@.*/, "", dev)}
+          ($1=="inet" || $1=="inet6") && dev!="" {print dev " " $2}'
+    else return 1
+    fi
+}
+route_devices() {
+    awk '{for (i=1;i<NF;i++) if ($i=="dev" && !seen[$(i+1)]++) print $(i+1)}'
+}
+show_qdisc() {
+    if has tc && qraw=$(tc qdisc show dev "$1" 2>/dev/null); then
+        qval=$(printf '%s\n' "$qraw" | awk '
+          $1=="qdisc" && $2!="ingress" && $2!="clsact" && ($0 ~ /[[:space:]]root([[:space:]]|$)/ || $0 ~ /[[:space:]]parent[[:space:]]/) && !seen[$2]++ {
+              if (n++) printf " + "; printf "%s", $2}
+          END {if (n) print ""}')
+        [ -z "$qval" ] || { say "$qval"; return; }
+    fi
+    qval=$(ip link show dev "$1" 2>/dev/null | awk '
+       NR==1 {for (i=1;i<NF;i++) if ($i=="qdisc") {print $(i+1); exit}}')
+    if [ -n "$qval" ]; then say "$qval（仅根队列）"; else say "未知"; fi
+}
+network_summary() {
+    limit=$1
+    cc=$(cat /proc/sys/net/ipv4/tcp_congestion_control 2>/dev/null) || cc=
+    qcfg=$(cat /proc/sys/net/core/default_qdisc 2>/dev/null) || qcfg=
+    case "$cc" in
+        bbr|bbr2|bbr3) say "BBR：已启用（$cc，本机新建 TCP）";;
+        '') say "BBR：未知";;
+        *) say "BBR：不是默认算法（当前 $cc）";;
+    esac
+    say "默认队列：${qcfg:-未知}（配置值）"
+    if has ip; then
+        if addr4=$(interface_addrs 4); then say "IPv4 地址：$(printf '%s\n' "$addr4" | brief_lines "$limit")"; else say "IPv4 地址：未知"; fi
+        if addr6=$(interface_addrs 6); then say "IPv6 地址：$(printf '%s\n' "$addr6" | brief_lines "$limit")"; else say "IPv6 地址：未知"; fi
+        if routes4=$(ip -4 route show default 2>/dev/null); then
+            dev4=$(printf '%s\n' "$routes4" | route_devices)
+            say "IPv4 默认出口：$(printf '%s\n' "$dev4" | brief_lines "$limit")"
+        else dev4=; unset routes4; say "IPv4 默认出口：未知"; fi
+        if routes6=$(ip -6 route show default 2>/dev/null); then
+            dev6=$(printf '%s\n' "$routes6" | route_devices)
+            say "IPv6 默认出口：$(printf '%s\n' "$dev6" | brief_lines "$limit")"
+        else dev6=; unset routes6; say "IPv6 默认出口：未知"; fi
+        devs=$(printf '%s\n%s\n' "$dev4" "$dev6" | awk 'NF && !seen[$0]++')
+        if [ -n "$devs" ]; then
+            printf '%s\n' "$devs" | while IFS= read -r dev; do
+                printf '%s: %s\n' "$dev" "$(show_qdisc "$dev")"
+            done | { res=$(brief_lines "$limit"); say "出口实际队列：$res"; }
+        elif [ -z "${routes4+x}" ] || [ -z "${routes6+x}" ]; then
+            say "出口实际队列：未知"
+        else
+            say "出口实际队列：未发现默认出口"
+        fi
+    else
+        say "地址、默认出口和实际队列：缺少 ip，无法读取"
+    fi
+    case "$(ipv6_state)" in
+        0) ip6state="未全局禁用";;
+        1) ip6state="内核报告禁用";;
+        *) ip6state="未知";;
+    esac
+    ip4state="防火墙未核对"
+    if [ -f "$RSTATE/ipv4.confirmed" ]; then
+        ip4state="有 netctl 阻断记录"
+    elif has nft && nft list tables >/dev/null 2>&1; then
+        if table_exists "$TABLE" || table_exists netctl_ipv4; then ip4state="被 netctl 阻断"; else ip4state="无 netctl 阻断"; fi
+    fi
+    say "协议状态：IPv4 $ip4state | IPv6 $ip6state"
+    if [ -r "$DNS" ]; then
+        dnslist=$(awk '$1=="nameserver" && NF>1 {
+            if ($2=="127.0.0.53" || $2=="127.0.0.54") print $2 "（本地解析器）"; else print $2
+        }' "$DNS" 2>/dev/null)
+        say "DNS：$(printf '%s\n' "$dnslist" | brief_lines "$limit")"
+    else
+        say "DNS：未知"
+    fi
+}
 status() {
     say "$OSNAME | $(uname -r) | netctl $NETCTL_VERSION"
-    case "$(ipv6_state)" in
-        0) say "IPv6：未全局禁用（仍需确认具体接口及地址）";;
-        1) say "IPv6：内核报告禁用";;
-        *) say "IPv6：未知";;
-    esac
-    if has nft && nft list tables >/dev/null 2>&1; then
-        if table_exists "$TABLE" || table_exists netctl_ipv4; then say "IPv4：检测到 netctl 阻断表"; else say "IPv4：未检测到 netctl 阻断表"; fi
-    else say "IPv4：无法核对 nftables 阻断表"; fi
+    network_summary 999999
     if pending; then say "待确认：IPv$(cat "$P/action")（--confirm / --rollback）"; fi
     if [ -r "$GAI" ]; then awk '/^# BEGIN NETCTL$/ {on=1} /^# END NETCTL$/ {on=0} on && /^precedence ::ffff:/ {print "地址优先级：" ($3==100?"IPv4":"IPv6")}' "$GAI"; fi
     say "DNS 管理方式：$(dns_mode)"
@@ -389,7 +466,10 @@ menu() {
         printf '\n'
         printf '%s\n' \
             "netctl ${NETCTL_VERSION} | ${OSNAME}" \
-            '------------------------------' \
+            '------------------------------'
+        network_summary 2
+        printf '\n'
+        printf '%s\n' \
             'IPv4' \
             '   1. IPv4 优先' \
             '   5. 试停 IPv4' \
