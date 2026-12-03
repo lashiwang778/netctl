@@ -4,7 +4,7 @@ set -u
 PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
 export PATH
 umask 077
-NETCTL_VERSION=0.2.0
+NETCTL_VERSION=0.2.1
 SELF=/usr/local/bin/netctl
 STATE=/var/lib/netctl/v2
 SYS=/proc/sys/net/ipv6/conf
@@ -386,13 +386,34 @@ install_self() {
 }
 menu() {
     while :; do
-        printf '\n%s\n' "netctl $NETCTL_VERSION | $OSNAME" \
-            '1. IPv4 优先  2. IPv6 优先' \
-            '3. 试停 IPv6  4. 恢复 IPv6' \
-            '5. 试停 IPv4  6. 恢复 IPv4' \
-            '7. Cloudflare DNS  8. Google DNS  9. 混合 DNS  10. 自定义 DNS' \
-            '11. 状态  12. 恢复新版修改  13. 确认试停  14. 立即回滚  0. 退出'
-        printf '请选择：'
+        printf '\n'
+        printf '%s\n' \
+            "netctl ${NETCTL_VERSION} | ${OSNAME}" \
+            '------------------------------' \
+            'IPv4' \
+            '   1. IPv4 优先' \
+            '   5. 试停 IPv4' \
+            '   6. 恢复 IPv4' \
+            '' \
+            'IPv6' \
+            '   2. IPv6 优先' \
+            '   3. 试停 IPv6' \
+            '   4. 恢复 IPv6' \
+            '' \
+            'DNS' \
+            '   7. Cloudflare DNS' \
+            '   8. Google DNS' \
+            '   9. 混合 DNS' \
+            '  10. 自定义 DNS' \
+            '' \
+            '状态与恢复' \
+            '  11. 查看状态' \
+            '  12. 恢复新版修改' \
+            '  13. 确认试停' \
+            '  14. 立即回滚' \
+            '' \
+            '   0. 退出'
+        printf '\n请选择 [0–14]：'
         IFS= read -r opt || return 0
         case "$opt" in
             1) execute priority 4;; 2) execute priority 6;;
